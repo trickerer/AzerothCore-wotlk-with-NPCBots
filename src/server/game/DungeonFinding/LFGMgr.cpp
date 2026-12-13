@@ -857,7 +857,7 @@ namespace lfg
 
         //npcbot
         const uint32 PLAYER_ROLE_ANY = PLAYER_ROLE_TANK | PLAYER_ROLE_HEALER | PLAYER_ROLE_DAMAGE;
-        auto try_generate_fake_dungeon_bots = [gguid, isContinue, &players, &dungeons, this](LfgRoleCheck& role_check) {
+        auto try_generate_fake_dungeon_bots = [isContinue, &players, &dungeons, this](LfgRoleCheck& role_check) {
             if (BotCfg::IsNpcBotModEnabled() && BotCfg::IsNpcBotDungeonFinderBotGenerationEnabled() && players.size() < static_cast<std::size_t>(MAXGROUPSIZE))
             {
                 const uint32 fake_entry = BOT_GIVER_ENTRY;
