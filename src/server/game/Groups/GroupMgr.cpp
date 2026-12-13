@@ -101,6 +101,31 @@ void GroupMgr::RemoveGroup(Group* group)
     GroupStore.erase(group->GetGUID().GetCounter());
 }
 
+void GroupMgr::QueueEndRoll(ObjectGuid::LowType groupLowGuid, ObjectGuid lootSourceGuid)
+{
+    if (!groupLowGuid || lootSourceGuid.IsEmpty())
+        return;
+
+    std::scoped_lock lock(_pendingEndRollsLock);
+    _pendingEndRolls.push_back({ groupLowGuid, lootSourceGuid });
+}
+
+void GroupMgr::ProcessPendingEndRolls()
+{
+    std::vector<PendingEndRoll> pending;
+    {
+        std::scoped_lock lock(_pendingEndRollsLock);
+        if (_pendingEndRolls.empty())
+            return;
+
+        pending.swap(_pendingEndRolls);
+    }
+
+    for (PendingEndRoll const& entry : pending)
+        if (Group* group = GetGroupByGUID(entry.GroupLowGuid))
+            group->EndRoll(entry.LootSourceGuid);
+}
+
 void GroupMgr::LoadGroups()
 {
     {
@@ -119,8 +144,11 @@ void GroupMgr::LoadGroups()
         CharacterDatabase.DirectExecute("DELETE FROM `groups` WHERE guid NOT IN (SELECT guid from group_member GROUP BY guid HAVING (SELECT (SELECT COUNT(guid) FROM group_member) + (SELECT COUNT(guid) FROM characters_npcbot_group_member)) > 1)");
         //end npcbot
 
-        // Delete invalid lfg_data
-        CharacterDatabase.DirectExecute("DELETE lfg_data FROM lfg_data LEFT JOIN `groups` ON lfg_data.guid = groups.guid WHERE groups.guid IS NULL OR groups.groupType <> 12");
+        // Delete invalid lfg_data. GROUPTYPE_LFG (8) is a flag: premade Dungeon Finder groups are saved
+        // without GROUPTYPE_LFG_RESTRICTED (4), so matching exactly 12 dropped their dungeon on restart.
+        CharacterDatabase.DirectExecute("DELETE lfg_data FROM lfg_data "
+                                        "LEFT JOIN `groups` ON lfg_data.guid = groups.guid "
+                                        "WHERE groups.guid IS NULL OR (groups.groupType & 8) = 0");
         // CharacterDatabase.DirectExecute("DELETE `groups` FROM `groups` LEFT JOIN lfg_data ON groups.guid = lfg_data.guid WHERE groups.groupType=12 AND lfg_data.guid IS NULL"); // group should be left so binds are cleared when disbanded
 
         InitGroupIds();
