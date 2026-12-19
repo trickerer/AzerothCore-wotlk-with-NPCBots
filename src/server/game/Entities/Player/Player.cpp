@@ -3883,23 +3883,15 @@ uint32 Player::resetTalentsCost() const
         return 10 * GOLD;
     else
     {
-        uint64 months = (GameTime::GetGameTime().count() - m_resetTalentsTime) / MONTH;
-        if (months > 0)
-        {
-            // This cost will be reduced by a rate of 5 gold per month
-            int32 new_cost = int32(m_resetTalentsCost - 5 * GOLD * months);
-            // to a minimum of 10 gold.
-            return (new_cost < 10 * GOLD ? 10 * GOLD : new_cost);
-        }
-        else
-        {
-            // After that it increases in increments of 5 gold
-            int32 new_cost = m_resetTalentsCost + 5 * GOLD;
-            // until it hits a cap of 50 gold.
-            if (new_cost > 50 * GOLD)
-                new_cost = 50 * GOLD;
-            return new_cost;
-        }
+        // A last reset time in the future counts as no elapsed month
+        int64 const elapsed = GameTime::GetGameTime().count() - m_resetTalentsTime;
+        int64 const months = elapsed > 0 ? elapsed / MONTH : 0;
+        // The cost falls by 5 gold per elapsed month, otherwise it rises by 5 gold per reset.
+        // Computed in int64 so neither direction can wrap around.
+        int64 const cost = months > 0 ? int64(m_resetTalentsCost) - 5 * GOLD * months
+            : int64(m_resetTalentsCost) + 5 * GOLD;
+        // It always stays between 10 and 50 gold, also for a stored cost above the cap
+        return uint32(std::clamp<int64>(cost, 10 * GOLD, 50 * GOLD));
     }
 }
 
@@ -4650,6 +4642,9 @@ void Player::ResurrectPlayer(float restore_percent, bool applySickness)
     if (GetSession()->IsARecruiter() || (GetSession()->GetRecruiterId() != 0))
         SetDynamicFlag(UNIT_DYNFLAG_REFER_A_FRIEND);
 
+    // Remove skinnable flag if still present (when resurrecting via Soulstone in battlegrounds or battlefield)
+    RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_SKINNABLE);
+
     setDeathState(DeathState::Alive);
     SendMoveRoot(false);
     SetWaterWalking(false);
@@ -4797,10 +4792,7 @@ Corpse* Player::CreateCorpse()
         flags |= CORPSE_FLAG_HIDE_CLOAK;
 
     // Xinef: Player can loop corpses while in BG or in WG
-    if (InBattleground() && !InArena())
-        flags |= CORPSE_FLAG_LOOTABLE;
-    Battlefield* Bf = sBattlefieldMgr->GetBattlefieldByBattleId(BATTLEFIELD_BATTLEID_WG);
-    if (Bf && Bf->IsWarTime())
+    if ((InBattleground() && !InArena()) || InBattlefield())
         flags |= CORPSE_FLAG_LOOTABLE;
 
     corpse->SetUInt32Value(CORPSE_FIELD_FLAGS, flags);
@@ -6912,6 +6904,7 @@ void Player::DuelComplete(DuelCompleteType type)
         return;
 
     Player* opponent      = duel->Opponent;
+    bool wasActive        = duel->State != DUEL_STATE_CHALLENGED;
     duel->State           = DUEL_STATE_COMPLETED;
     opponent->duel->State = DUEL_STATE_COMPLETED;
 
@@ -7044,6 +7037,13 @@ void Player::DuelComplete(DuelCompleteType type)
 
     opponent->duel.reset(nullptr);
     duel.reset(nullptr);
+
+    // Duelists regain group visibility of each other's stealth and invisibility
+    if (wasActive)
+    {
+        UpdateObjectVisibility();
+        opponent->UpdateObjectVisibility();
+    }
 }
 
 //---------------------------------------------------------//
@@ -8424,7 +8424,7 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type)
                     if (!allowedLooters.empty())
                         for (ObjectGuid const& allowedGuid : allowedLooters)
                             if (Player* allowedPlayer = ObjectAccessor::FindPlayer(allowedGuid))
-                                loot->FillNotNormalLootFor(allowedPlayer);
+                                loot->FillNotNormalLootFor(allowedPlayer, go);
                 }
             }
             if (GameObjectTemplateAddon const* addon = go->GetTemplateAddon())
@@ -9623,6 +9623,11 @@ Pet* Player::SummonPet(uint32 entry, float x, float y, float z, float ang, PetTy
         pet->SetFullHealth();
         pet->SetPower(POWER_MANA, pet->GetMaxPower(POWER_MANA));
         pet->SetUInt32Value(UNIT_FIELD_PET_NAME_TIMESTAMP, uint32(GameTime::GetGameTime().count())); // cast can't be helped in this case
+
+        // The first save below must already store the generated name, or a crash before the next save keeps the template name
+        std::string newName = sObjectMgr->GeneratePetName(entry);
+        if (!newName.empty())
+            pet->SetName(newName);
     }
 
     map->AddToMap(pet->ToCreature(), true);
@@ -11320,8 +11325,7 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
         // check for personal arena rating requirement
         if (GetMaxPersonalArenaRatingRequirement(iece->reqarenaslot) < iece->reqpersonalarenarating)
         {
-            // probably not the proper equip err
-            SendEquipError(EQUIP_ERR_CANT_EQUIP_RANK, nullptr, nullptr);
+            SendEquipError(EQUIP_ERR_PERSONAL_ARENA_RATING_TOO_LOW, nullptr, nullptr);
             return false;
         }
     }
@@ -11733,27 +11737,6 @@ bool Player::CanAlwaysSee(WorldObject const* obj) const
     return false;
 }
 
-bool Player::IsAlwaysDetectableFor(WorldObject const* seer) const
-{
-    if (Unit::IsAlwaysDetectableFor(seer))
-        return true;
-
-    if (duel && duel->State != DUEL_STATE_CHALLENGED && duel->Opponent == seer)
-    {
-        return false;
-    }
-
-    if (Player const* seerPlayer = seer->ToPlayer())
-    {
-        if (IsGroupVisibleFor(seerPlayer))
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 bool Player::IsVisibleGloballyFor(Player const* u) const
 {
     if (!u)
@@ -11854,7 +11837,17 @@ void Player::SetGroup(Group* group, int8 subgroup)
         m_group.setSubGroup((uint8)subgroup);
     }
 
-    UpdateObjectVisibility(false);
+    UpdateGroupVisibility();
+}
+
+void Player::UpdateGroupVisibility()
+{
+    UpdateObjectVisibility();
+
+    // Group members see each other's pets and summons through stealth and invisibility
+    for (Unit* controlled : m_Controlled)
+        if (controlled->IsInWorld())
+            controlled->UpdateObjectVisibility();
 }
 
 void Player::SendInitialPacketsBeforeAddToMap()
@@ -13634,7 +13627,8 @@ PartyResult Player::CanUninviteFromGroup(ObjectGuid targetPlayerGUID) const
             if (Aura* dungeonCooldownAura = target->GetAura(lfg::LFG_SPELL_DUNGEON_COOLDOWN))
             {
                 int32 elapsedTime = dungeonCooldownAura->GetMaxDuration() - dungeonCooldownAura->GetDuration();
-                if (static_cast<int32>(sWorld->getIntConfig(CONFIG_LFG_KICK_PREVENTION_TIMER)) > elapsedTime)
+                uint32 preventionTime = sWorld->getIntConfig(CONFIG_LFG_KICK_PREVENTION_TIMER) * IN_MILLISECONDS;
+                if (static_cast<int32>(preventionTime) > elapsedTime)
                 {
                     return ERR_PARTY_LFG_BOOT_NOT_ELIGIBLE_S;
                 }
@@ -13692,6 +13686,8 @@ void Player::SetBattlegroundOrBattlefieldRaid(Group* group, int8 subgroup)
     m_group.unlink();
     m_group.link(group, this);
     m_group.setSubGroup((uint8)subgroup);
+
+    UpdateGroupVisibility();
 }
 
 void Player::RemoveFromBattlegroundOrBattlefieldRaid()
@@ -13704,6 +13700,8 @@ void Player::RemoveFromBattlegroundOrBattlefieldRaid()
         m_group.setSubGroup(GetOriginalSubGroup());
     }
     SetOriginalGroup(nullptr);
+
+    UpdateGroupVisibility();
 }
 
 void Player::SetOriginalGroup(Group* group, int8 subgroup)
@@ -14410,13 +14408,22 @@ uint32 Player::GetPhaseMaskForSpawn() const
     return phase;
 }
 
-InventoryResult Player::CanEquipUniqueItem(Item* pItem, uint8 eslot, uint32 limit_count) const
+InventoryResult Player::CanEquipUniqueItem(Item* pItem, uint8 eslot, uint32 limit_count,
+    uint32* itemLimitCategory) const
 {
+    if (itemLimitCategory)
+        *itemLimitCategory = 0;
+
     ItemTemplate const* pProto = pItem->GetTemplate();
 
     // proto based limitations
     if (InventoryResult res = CanEquipUniqueItem(pProto, eslot, limit_count))
+    {
+        if (itemLimitCategory && res == EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_SOCKETED_EXCEEDED)
+            *itemLimitCategory = pProto->ItemLimitCategory;
+
         return res;
+    }
 
     // check unique-equipped on gems
     for (uint32 enchant_slot = SOCK_ENCHANTMENT_SLOT; enchant_slot <= PRISMATIC_ENCHANTMENT_SLOT; ++enchant_slot)
@@ -14440,7 +14447,12 @@ InventoryResult Player::CanEquipUniqueItem(Item* pItem, uint8 eslot, uint32 limi
                                  ? pItem->GetGemCountWithLimitCategory(pGem->ItemLimitCategory) : 1;
 
         if (InventoryResult res = CanEquipUniqueItem(pGem, eslot, gem_limit_count))
+        {
+            if (itemLimitCategory && res == EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_SOCKETED_EXCEEDED)
+                *itemLimitCategory = pGem->ItemLimitCategory;
+
             return res;
+        }
     }
 
     return EQUIP_ERR_OK;
@@ -14466,11 +14478,11 @@ InventoryResult Player::CanEquipUniqueItem(ItemTemplate const* itemProto, uint8 
         // NOTE: limitEntry->mode not checked because if item have have-limit then it applied and to equip case
 
         if (limit_count > limitEntry->maxCount)
-            return EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_EQUIPPED_EXCEEDED;
+            return EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_SOCKETED_EXCEEDED;
 
         // there is an equip limit on this item
         if (HasItemOrGemWithLimitCategoryEquipped(itemProto->ItemLimitCategory, limitEntry->maxCount - limit_count + 1, except_slot))
-            return EQUIP_ERR_ITEM_MAX_COUNT_EQUIPPED_SOCKETED;
+            return EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_SOCKETED_EXCEEDED;
     }
 
     return EQUIP_ERR_OK;
