@@ -286,7 +286,7 @@ public:
     uint8 GetBotComboPoints() const;
     float GetBotAmmoDPS() const;
 
-    MeleeHitOutcome BotRollCustomMeleeOutcomeAgainst(Unit const* victim, WeaponAttackType attType) const;
+    MeleeHitOutcome BotRollCustomMeleeOutcomeAgainst(Unit const* victim, WeaponAttackType attType, Spell const* meleeSpell = nullptr) const;
 
     float GetTotalBotStat(BotStatMods stat) const { return _getTotalBotStat(stat); }
 

@@ -262,6 +262,23 @@ void PetAI::UpdateAI(uint32 diff)
             if (me->GetSpellHistory()->HasCooldown(spellInfo->Id))
                 continue;
 
+            // A spell that waits for the next swing is not cast again, and the others leave the power it needs.
+            // The spell of the last swing stays here until the next update
+            Spell* meleeSpell = me->GetCurrentSpell(CURRENT_MELEE_SPELL);
+            if (meleeSpell && meleeSpell->getState() != SPELL_STATE_FINISHED)
+            {
+                if (meleeSpell->GetSpellInfo() == spellInfo)
+                    continue;
+
+                if (meleeSpell->GetSpellInfo()->PowerType == spellInfo->PowerType)
+                {
+                    int32 const cost = spellInfo->CalcPowerCost(me, spellInfo->GetSchoolMask());
+                    int32 const power = int32(me->GetPower(Powers(spellInfo->PowerType)));
+                    if (cost > 0 && power < cost + meleeSpell->GetPowerCost())
+                        continue;
+                }
+            }
+
             if (spellInfo->IsPositive())
             {
                 if (spellInfo->CanBeUsedInCombat())
@@ -632,7 +649,8 @@ void PetAI::DoAttack(Unit* target, bool chase)
     {
         // xinef: properly fix fake combat after pet is sent to attack
         if (Unit* owner = me->GetOwner())
-            owner->SetUnitFlag(UNIT_FLAG_PET_IN_COMBAT);
+            if (!owner->IsCreature() || owner->IsControlledByPlayer())
+                owner->SetUnitFlag(UNIT_FLAG_PET_IN_COMBAT);
 
         me->SetUnitFlag(UNIT_FLAG_PET_IN_COMBAT);
 
@@ -728,9 +746,13 @@ bool PetAI::CanAttack(Unit* target, SpellInfo const* spellInfo)
     if (me->HasUnitState(UNIT_STATE_LOST_CONTROL))
         return false;
 
-    // xinef: pets of mounted players have stunned flag only, check this also
+    // xinef: charmed npcs of mounted players have stunned flag only, check this also
     if (me->HasUnitFlag(UNIT_FLAG_STUNNED))
         return false;
+
+    if (Pet const* pet = me->ToPet())
+        if (pet->HasActionsDisabled())
+            return false;
 
     // pussywizard: TEMP!
     if (!me->GetCharmInfo())

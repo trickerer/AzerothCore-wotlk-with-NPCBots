@@ -20809,10 +20809,12 @@ int32 bot_ai::GetBotResistanceBonus(SpellSchoolMask mask) const
     return resist;
 }
 
-MeleeHitOutcome bot_ai::BotRollCustomMeleeOutcomeAgainst(Unit const* victim, WeaponAttackType attType) const
+MeleeHitOutcome bot_ai::BotRollCustomMeleeOutcomeAgainst(Unit const* victim, WeaponAttackType attType, Spell const* meleeSpell) const
 {
     if (GetNextAttackMeleeOutCome() != MELEE_HIT_CRUSHING)
         return GetNextAttackMeleeOutCome();
+    if (meleeSpell)
+        return me->RollMeleeOutcomeWithSpell(victim, const_cast<Spell*>(meleeSpell));
     return me->RollMeleeOutcomeAgainst(victim, attType);
 }
 

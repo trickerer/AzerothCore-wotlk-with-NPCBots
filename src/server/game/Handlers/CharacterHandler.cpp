@@ -19,6 +19,7 @@
 #include "AreaDefines.h"
 #include "ArenaTeamMgr.h"
 #include "AuctionHouseMgr.h"
+#include "BattlefieldMgr.h"
 #include "Battleground.h"
 #include "CalendarMgr.h"
 #include "CharacterCache.h"
@@ -44,8 +45,8 @@
 #include "Player.h"
 #include "PlayerDump.h"
 #include "QueryHolder.h"
-#include "RBAC.h"
 #include "RaceMgr.h"
+#include "RBAC.h"
 #include "Realm.h"
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
@@ -404,7 +405,7 @@ void WorldSession::HandleCharCreateOpcode(WorldPacket& recvData)
     }
 
     // check name limitations
-    uint8 res = ObjectMgr::CheckPlayerName(createInfo->Name, true);
+    uint8 res = ObjectMgr::CheckPlayerName(createInfo->Name, true, GetSessionDbLocaleIndex());
     if (res != CHAR_NAME_SUCCESS)
     {
         if (res != CHAR_NAME_RESERVED || !HasPermission(rbac::RBAC_PERM_SKIP_CHECK_CHARACTER_CREATION_RESERVEDNAME))
@@ -854,15 +855,7 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
                         break;
                     }
 
-                    Player* plMover = sess->GetPlayer()->m_mover->ToPlayer();
-                    if (!plMover)
-                        break;
-
-                    WorldPacket pkt(MSG_MOVE_TELEPORT_ACK, 20);
-                    pkt << plMover->GetPackGUID();
-                    pkt << uint32(0); // flags
-                    pkt << uint32(0); // time
-                    sess->HandleMoveTeleportAck(pkt);
+                    sess->CompleteNearTeleport();
                 }
             }
             if (!p->FindMap() || !p->IsInWorld() || sess->IsKicked())
@@ -870,6 +863,9 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
                 SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
                 return;
             }
+
+            // The new client has no teleport to ack
+            p->SetNearTeleportAckOverdue(false);
 
             sess->SetPlayer(nullptr);
             SetPlayer(p);
@@ -1014,6 +1010,7 @@ void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
     }
 
     pCurrChar->SendInitialPacketsAfterAddToMap();
+    sBattlefieldMgr->SendQueueStatusOnLogin(pCurrChar);
 
     if (!sToCloud9Sidecar->ClusterModeEnabled())
     {
@@ -1068,7 +1065,7 @@ void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
         if (!pCurrChar->HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
         {
             sScriptMgr->OnPlayerFfaPvpStateUpdate(pCurrChar,true);
-            pCurrChar->SetByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+            pCurrChar->SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, true);
         }
 
     if (pCurrChar->HasPlayerFlag(PLAYER_FLAGS_CONTESTED_PVP))
@@ -1247,6 +1244,13 @@ void WorldSession::HandlePlayerLoginToCharInWorld(Player* pCurrChar)
     if (pCurrChar->GetVehicle())
         pCurrChar->ExitVehicle();
 
+    // The attack goes on, but the client has forgotten its swing error
+    pCurrChar->ResetSwingErrorMsg();
+
+    // The client starts in the normal phase, and the phase auras aren't loaded again
+    if (pCurrChar->GetPhaseMask() != PHASEMASK_NORMAL)
+        SendSetPhaseShift(pCurrChar->GetPhaseMask());
+
     pCurrChar->SendDungeonDifficulty(false);
 
     WorldPacket data(SMSG_LOGIN_VERIFY_WORLD, 20);
@@ -1306,6 +1310,7 @@ void WorldSession::HandlePlayerLoginToCharInWorld(Player* pCurrChar)
 
     pCurrChar->CleanupChannels();
     pCurrChar->SendInitialPacketsAfterAddToMap();
+    sBattlefieldMgr->SendQueueStatusOnLogin(pCurrChar);
     uint32 currZone, currArea;
     pCurrChar->GetZoneAndAreaId(currZone, currArea);
     pCurrChar->SendInitWorldStates(currZone, currArea);
@@ -1483,7 +1488,7 @@ void WorldSession::HandleCharRenameOpcode(WorldPacket& recvData)
         return;
     }
 
-    uint8 res = ObjectMgr::CheckPlayerName(renameInfo->Name, true);
+    uint8 res = ObjectMgr::CheckPlayerName(renameInfo->Name, true, GetSessionDbLocaleIndex());
     if (res != CHAR_NAME_SUCCESS)
     {
         if (res != CHAR_NAME_RESERVED || !HasPermission(rbac::RBAC_PERM_SKIP_CHECK_CHARACTER_CREATION_RESERVEDNAME))
@@ -1684,7 +1689,7 @@ void WorldSession::HandleAlterAppearance(WorldPacket& recvData)
         return;
     }
 
-    uint32 cost = _player->GetBarberShopCost(bs_hair->hair_id, Color, bs_facialHair->hair_id, bs_skinColor);
+    uint32 cost = _player->GetBarberShopCost(bs_hair, Color, bs_facialHair, bs_skinColor);
 
     // 0 - ok
     // 1, 3 - not enough money
@@ -1849,7 +1854,8 @@ void WorldSession::HandleCharCustomizeCallback(std::shared_ptr<CharacterCustomiz
         return;
     }
 
-    ResponseCodes res = static_cast<ResponseCodes>(ObjectMgr::CheckPlayerName(customizeInfo->Name, true));
+    ResponseCodes res = static_cast<ResponseCodes>(
+        ObjectMgr::CheckPlayerName(customizeInfo->Name, true, GetSessionDbLocaleIndex()));
     if (res != CHAR_NAME_SUCCESS)
     {
         if (res != CHAR_NAME_RESERVED || !HasPermission(rbac::RBAC_PERM_SKIP_CHECK_CHARACTER_CREATION_RESERVEDNAME))
@@ -2021,7 +2027,8 @@ void WorldSession::HandleEquipmentSetUse(WorldPacket& recvData)
         if (itemGuid)
         {
             item = _player->GetItemByGuid(itemGuid);
-            if (!item)
+            // the client leaves bank items out unless the bank is open
+            if (!item || (_player->IsBankPos(item->GetPos()) && !CanUseBank()))
             {
                 errorId = 1;
                 continue;
@@ -2359,7 +2366,8 @@ void WorldSession::HandleCharFactionOrRaceChangeCallback(std::shared_ptr<Charact
         return;
     }
 
-    ResponseCodes res = static_cast<ResponseCodes>(ObjectMgr::CheckPlayerName(factionChangeInfo->Name, true));
+    ResponseCodes res = static_cast<ResponseCodes>(
+        ObjectMgr::CheckPlayerName(factionChangeInfo->Name, true, GetSessionDbLocaleIndex()));
     if (res != CHAR_NAME_SUCCESS)
     {
         if (res != CHAR_NAME_RESERVED || !HasPermission(rbac::RBAC_PERM_SKIP_CHECK_CHARACTER_CREATION_RESERVEDNAME))

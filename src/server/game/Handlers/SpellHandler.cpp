@@ -26,7 +26,7 @@
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellMgr.h"
-#include "Totem.h"
+#include "TemporarySummon.h"
 #include "TotemPackets.h"
 #include "Vehicle.h"
 #include "WorldPacket.h"
@@ -65,6 +65,27 @@ bool CanCancelAura(SpellInfo const* spellInfo)
     return !spellInfo->HasAttribute(SPELL_ATTR0_NO_AURA_CANCEL) &&
         spellInfo->IsPositive() &&
         !spellInfo->IsPassive();
+}
+
+// Stances allow every item; other forms only what their flags or the item's flag allow
+bool CanUseItemInShapeshiftForm(Player const* player, ItemTemplate const* proto)
+{
+    SpellShapeshiftFormEntry const* form = sSpellShapeshiftFormStore.LookupEntry(player->GetShapeshiftForm());
+    if (!form || (form->flags1 & (SHAPESHIFT_FLAG_STANCE | SHAPESHIFT_FLAG_CAN_USE_ITEMS)))
+        return true;
+
+    if ((form->flags1 & SHAPESHIFT_FLAG_CAN_USE_EQUIPPED_ITEMS) && proto->InventoryType != INVTYPE_NON_EQUIP)
+        return true;
+
+    return proto->HasFlag(ITEM_FLAG_USE_WHEN_SHAPESHIFTED);
+}
+
+// Ends the cast in the client without an error message. The client keeps every cast it sent pending, with its action
+// button lit, until the server answers it.
+void SendUnreportedCastFailure(Player* player, uint32 spellId, uint8 castCount)
+{
+    if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId))
+        Spell::SendCastResult(player, spellInfo, castCount, SPELL_FAILED_DONT_REPORT);
 }
 
 bool IsPointOnTrajectory(Position const& srcPos, Position const& dstPos, float elevation, float x, float y, float z)
@@ -147,10 +168,6 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
     /// @todo: add targets.read() check
     Player* pUser = _player;
 
-    // ignore for remote control state
-    if (pUser->m_mover != pUser)
-        return;
-
     uint8 bagIndex, slot, castFlags;
     uint8 castCount;                                       // next cast if exists (single or not)
     ObjectGuid itemGUID;
@@ -159,6 +176,14 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
 
     recvPacket >> bagIndex >> slot >> castCount >> spellId >> itemGUID >> glyphIndex >> castFlags;
 
+    // ignore for remote control state
+    if (pUser->m_mover != pUser)
+    {
+        SendUnreportedCastFailure(pUser, spellId, castCount);
+        recvPacket.rfinish(); // prevent spam at ignore packet
+        return;
+    }
+
     if (glyphIndex >= MAX_GLYPH_SLOT_INDEX)
     {
         pUser->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, nullptr, nullptr);
@@ -166,9 +191,10 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
     }
 
     Item* pItem = pUser->GetUseableItemByPos(bagIndex, slot);
-    if (!pItem)
+    if (!pItem || pItem->GetGUID() != itemGUID)
     {
-        pUser->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, nullptr, nullptr);
+        // A queued use can find its item moved. The client ends the use only for an error that names the item
+        pUser->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, pUser->GetItemByGuid(itemGUID), nullptr);
         return;
     }
 
@@ -181,18 +207,6 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    // fail if we are cancelling pending request
-    if (!_player->SpellQueue.empty())
-    {
-        PendingSpellCastRequest& request = _player->SpellQueue.front(); // Peek at the first spell
-        if (request.cancelInProgress)
-        {
-            pUser->SendEquipError(EQUIP_ERR_NONE, pItem, nullptr);
-            recvPacket.rfinish(); // prevent spam at ignore packet
-            return;
-        }
-    }
-
     // try queue spell if it can't be executed right now
     if (!_player->CanExecutePendingSpellCastRequest(spellInfo, pItem->GetEntry()))
         if (_player->CanRequestSpellCast(spellInfo, pItem->GetEntry()))
@@ -202,19 +216,13 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
             _player->SpellQueue.emplace_back(
                 spellId,
                 spellInfo->GetCategory(),
+                castCount,
                 std::move(packetCopy), // Move ownership of copied packet
                 true, // itemCast
-                false,
                 pItem->GetEntry()
             );
             return;
         }
-
-    if (pItem->GetGUID() != itemGUID)
-    {
-        pUser->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, nullptr, nullptr);
-        return;
-    }
 
     LOG_DEBUG("network", "WORLD: CMSG_USE_ITEM packet, bagIndex: {}, slot: {}, castCount: {}, spellId: {}, Item: {}, glyphIndex: {}, data length = {}", bagIndex, slot, castCount, spellId, pItem->GetEntry(), glyphIndex, (uint32)recvPacket.size());
 
@@ -236,6 +244,12 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
     if (msg != EQUIP_ERR_OK)
     {
         pUser->SendEquipError(msg, pItem, nullptr);
+        return;
+    }
+
+    if (!CanUseItemInShapeshiftForm(pUser, proto))
+    {
+        Spell::SendCastResult(pUser, spellInfo, castCount, SPELL_FAILED_NO_ITEMS_WHILE_SHAPESHIFTED);
         return;
     }
 
@@ -509,6 +523,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
     Unit* mover = _player->m_mover;
     if (mover != _player && mover->IsPlayer())
     {
+        SendUnreportedCastFailure(_player, spellId, castCount);
         recvPacket.rfinish(); // prevent spam at ignore packet
         return;
     }
@@ -522,21 +537,6 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    // fail if we are cancelling pending request
-    if (!_player->SpellQueue.empty())
-    {
-        PendingSpellCastRequest& request = _player->SpellQueue.front(); // Peek at the first spell
-        if (request.cancelInProgress)
-        {
-            Spell* spell = new Spell(_player, spellInfo, TRIGGERED_NONE);
-            spell->m_cast_count = castCount;
-            spell->SendCastResult(SPELL_FAILED_DONT_REPORT);
-            spell->finish(false);
-            recvPacket.rfinish(); // prevent spam at ignore packet
-            return;
-        }
-    }
-
     // try queue spell if it can't be executed right now
     if (!_player->CanExecutePendingSpellCastRequest(spellInfo))
     {
@@ -547,6 +547,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
             _player->SpellQueue.emplace_back(
                 spellId,
                 spellInfo->GetCategory(),
+                castCount,
                 std::move(packetCopy) // Move ownership of copied packet
             );
             return;
@@ -586,7 +587,10 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
             */
 
             if (!allow)
+            {
+                SendUnreportedCastFailure(_player, spellId, castCount);
                 return;
+            }
         }
     }
     else
@@ -609,6 +613,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
                             if (!allow)
                             {
                                 //cheater? kick? ban?
+                                SendUnreportedCastFailure(_player, spellId, castCount);
                                 recvPacket.rfinish(); // prevent spam at ignore packet
                                 return;
                             }
@@ -623,6 +628,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
         if ((mover->IsCreature() && !mover->ToCreature()->HasSpell(spellId)) || spellInfo->IsPassive())
         {
             //cheater? kick? ban?
+            SendUnreportedCastFailure(_player, spellId, castCount);
             recvPacket.rfinish(); // prevent spam at ignore packet
             return;
         }
@@ -645,6 +651,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
     // can't use our own spells when we're in possession of another unit,
     if (_player->isPossessing())
     {
+        SendUnreportedCastFailure(_player, oldSpellId, castCount); // the spell the client sent
         return;
     }
 
@@ -682,7 +689,7 @@ void WorldSession::HandleCancelCastOpcode(WorldPacket& recvPacket)
     recvPacket.read_skip<uint8>();                          // counter, increments with every CANCEL packet, don't use for now
     recvPacket >> spellId;
 
-    _player->SpellQueue.clear();
+    _player->CancelSpellCastRequests();
 
     _player->InterruptSpell(CURRENT_MELEE_SPELL);
     if (_player->IsNonMeleeSpellCast(false))
@@ -816,19 +823,17 @@ void WorldSession::HandleTotemDestroyed(WorldPackets::Totem::TotemDestroyed& tot
     if (_player->m_mover != _player)
         return;
 
-    uint8 slotId = totemDestroyed.Slot;
-    slotId += SUMMON_SLOT_TOTEM_FIRE;
-
-    if (slotId >= MAX_TOTEM_SLOT)
+    if (totemDestroyed.Slot >= MAX_TOTEM_SLOT - SUMMON_SLOT_TOTEM_FIRE)
         return;
 
-    if (!_player->m_SummonSlot[slotId])
+    // not only totems: a death knight's ghoul uses these slots too
+    ObjectGuid summonGuid = _player->m_SummonSlot[SUMMON_SLOT_TOTEM_FIRE + totemDestroyed.Slot];
+    if (!summonGuid)
         return;
 
-    Creature* totem = GetPlayer()->GetMap()->GetCreature(_player->m_SummonSlot[slotId]);
-    // Don't unsummon sentry totem
-    if (totem && totem->IsTotem())
-        totem->ToTotem()->UnSummon();
+    Creature* summon = _player->GetMap()->GetCreature(summonGuid);
+    if (summon && summon->IsSummon())
+        summon->ToTempSummon()->UnSummon();
 }
 
 void WorldSession::HandleSelfResOpcode(WorldPacket& /*recvData*/)
@@ -863,6 +868,14 @@ void WorldSession::HandleSpellClick(WorldPacket& recvData)
 
     /// @todo: Unit::SetCharmedBy: 28782 is not in world but 0 is trying to charm it! -> crash
     if (!unit->IsInWorld())
+        return;
+
+    // The client only clicks a unit with the spellclick flag that doesn't prevent it, within reach and in its phase.
+    // Kept here, not in Unit::HandleSpellClick: core and scripts also board vehicles through that.
+    if (!unit->HasNpcFlag(UNIT_NPC_FLAG_SPELLCLICK) || unit->HasUnitFlag2(UNIT_FLAG2_PREVENT_SPELL_CLICK))
+        return;
+
+    if (!unit->IsWithinDistInMap(_player, INTERACTION_DISTANCE))
         return;
 
     unit->HandleSpellClick(_player);

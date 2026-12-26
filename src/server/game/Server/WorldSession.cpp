@@ -144,6 +144,8 @@ WorldSession::WorldSession(uint32 id, std::string&& name, uint32 accountFlags, s
     isRecruiter(isARecruiter),
     m_currentVendorEntry(0),
     _calendarEventCreationCooldown(0),
+    _mailListRefillTimer(0),
+    _shownMailTracked(false),
     _addonMessageReceiveCount(0),
     _timeSyncClockDeltaQueue(6),
     _timeSyncClockDelta(0),
@@ -279,6 +281,11 @@ uint8 WorldSession::GetBillingPlanFlags() const
 std::string const& WorldSession::GetPlayerName() const
 {
     return _player ? _player->GetName() : DefaultPlayerName;
+}
+
+std::string WorldSession::GetLoggableAddress(std::string const& address)
+{
+    return sWorld->getBoolConfig(CONFIG_ALLOW_LOGGING_IP_ADDRESSES_IN_DATABASE) ? address : "0.0.0.0";
 }
 
 std::string WorldSession::GetPlayerInfo() const
@@ -810,6 +817,18 @@ bool WorldSession::Update(uint32 diff, PacketFilter& updater)
             _warden->Update(diff);
         }
 
+        if (_mailListRefillTimer && _player && _player->IsInWorld())
+        {
+            if (diff >= _mailListRefillTimer)
+            {
+                _mailListRefillTimer = 0;
+                if (sWorld->getIntConfig(CONFIG_MAIL_AUTO_REFILL_INBOX))
+                    SendMailList(true);
+            }
+            else
+                _mailListRefillTimer -= diff;
+        }
+
         // The old map stays linked to the player until the worldport ack. A client still loading
         // handles the new map's packets once its load is done, as it would after its own ack.
         uint32 const farTeleportTimeout = sWorld->getIntConfig(CONFIG_FAR_TELEPORT_TIMEOUT);
@@ -1094,6 +1113,10 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
         }
 
         SetPlayer(nullptr); // pointer already deleted
+
+        _mailListRefillTimer = 0;
+        _shownMailIds.clear();
+        _shownMailTracked = false;
 
         //! Send the 'logout complete' packet to the client
         //! Client will respond by sending 3x CMSG_CANCEL_TRADE, which we currently dont handle
@@ -1451,16 +1474,21 @@ void WorldSession::ReadMovementInfo(WorldPacket& data, MovementInfo* mi)
             mi->RemoveMovementFlag((maskToRemove));
 #endif
 
-    /*! This must be a packet spoofing attempt. MOVEMENTFLAG_ROOT sent from the client is not valid
-        in conjunction with any of the moving movement flags such as MOVEMENTFLAG_FORWARD.
-        It will freeze clients that receive this player's movement info.
-    */
-    REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_ROOT),
-        MOVEMENTFLAG_ROOT);
+    // The unit the packet moves carries these flags: the player, or the vehicle or creature it controls
+    Unit const* mover = GetPlayer()->m_mover;
 
     //! Cannot hover without SPELL_AURA_HOVER
-    REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_HOVER) && !GetPlayer()->HasHoverAura(),
+    REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_HOVER) && !mover->HasHoverAura(),
         MOVEMENTFLAG_HOVER);
+
+    /*! A vehicle the server rooted (a cannon, a turret) keeps the root while its driver turns and aims it.
+        In any other case this must be a packet spoofing attempt: together with hovering or with any of the
+        movement flags that change the position, such as MOVEMENTFLAG_FORWARD, MOVEMENTFLAG_ROOT will freeze
+        clients that receive this movement info.
+    */
+    REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_ROOT) && (!mover->IsCreature() || !mover->IsRooted() ||
+        mi->HasMovementFlag(MOVEMENTFLAG_MASK_CHANGING_POSITION | MOVEMENTFLAG_HOVER)),
+        MOVEMENTFLAG_ROOT);
 
     //! Cannot disable gravity unless set by the server
     REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_DISABLE_GRAVITY) &&
@@ -1489,12 +1517,12 @@ void WorldSession::ReadMovementInfo(WorldPacket& data, MovementInfo* mi)
 
     //! Cannot walk on water without SPELL_AURA_WATER_WALK
     REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_WATERWALKING) &&
-        !GetPlayer()->HasWaterWalkAura() &&
-        !GetPlayer()->HasGhostAura(),
+        !mover->HasWaterWalkAura() &&
+        !mover->HasGhostAura(),
         MOVEMENTFLAG_WATERWALKING);
 
     //! Cannot feather fall without SPELL_AURA_FEATHER_FALL
-    REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_FALLING_SLOW) && !GetPlayer()->HasFeatherFallAura(),
+    REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_FALLING_SLOW) && !mover->HasFeatherFallAura(),
         MOVEMENTFLAG_FALLING_SLOW);
 
     /*! Cannot fly if no fly auras present. Exception is being a GM.
@@ -1506,8 +1534,9 @@ void WorldSession::ReadMovementInfo(WorldPacket& data, MovementInfo* mi)
     REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_FLYING | MOVEMENTFLAG_CAN_FLY) && GetSecurity() == SEC_PLAYER && !GetPlayer()->m_mover->HasFlyAura() && !GetPlayer()->m_mover->HasIncreaseMountedFlightSpeedAura(),
         MOVEMENTFLAG_FLYING | MOVEMENTFLAG_CAN_FLY);
 
-    //! Cannot fly and fall at the same time
-    REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_CAN_FLY | MOVEMENTFLAG_DISABLE_GRAVITY) && mi->HasMovementFlag(MOVEMENTFLAG_FALLING),
+    //! Cannot fly and fall at the same time. A unit that can fly but isn't flying falls like any other.
+    REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_FLYING | MOVEMENTFLAG_DISABLE_GRAVITY) &&
+        mi->HasMovementFlag(MOVEMENTFLAG_FALLING),
         MOVEMENTFLAG_FALLING);
 
     REMOVE_VIOLATING_FLAGS(mi->HasMovementFlag(MOVEMENTFLAG_SPLINE_ENABLED) &&

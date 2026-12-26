@@ -60,6 +60,12 @@ void WorldSession::HandleSplitItemOpcode(WorldPackets::Item::SplitItem& packet)
         return;
     }
 
+    if ((_player->IsBankPos(src) || _player->IsBankPos(dst)) && !CanUseBank())
+    {
+        _player->SendEquipError(EQUIP_ERR_TOO_FAR_AWAY_FROM_BANK, _player->GetItemByPos(src), nullptr);
+        return;
+    }
+
     _player->SplitItem(src, dst, packet.Count);
 }
 
@@ -113,6 +119,12 @@ void WorldSession::HandleAutoEquipItemSlotOpcode(WorldPackets::Item::AutoEquipIt
     if (!item || item->GetPos() == dstpos)
         return;
 
+    if (_player->IsBankPos(item->GetPos()) && !CanUseBank())
+    {
+        _player->SendEquipError(EQUIP_ERR_TOO_FAR_AWAY_FROM_BANK, item, nullptr);
+        return;
+    }
+
     _player->SwapItem(item->GetPos(), dstpos);
 }
 
@@ -161,6 +173,12 @@ void WorldSession::HandleAutoEquipItemOpcode(WorldPackets::Item::AutoEquipItem& 
     Item* pSrcItem  = _player->GetItemByPos(packet.SourceBag, packet.SourceSlot);
     if (!pSrcItem)
         return;                                             // only at cheat
+
+    if (_player->IsBankPos(packet.SourceBag, packet.SourceSlot) && !CanUseBank())
+    {
+        _player->SendEquipError(EQUIP_ERR_TOO_FAR_AWAY_FROM_BANK, pSrcItem, nullptr);
+        return;
+    }
 
     ItemTemplate const* pProto = pSrcItem->GetTemplate();
     if (!pProto)
@@ -609,6 +627,9 @@ void WorldSession::HandleSellItemOpcode(WorldPackets::Item::SellItem& packet)
         GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
 
     Item* pItem = _player->GetItemByGuid(packet.ItemGuid);
+    if (pItem && _player->IsBankPos(pItem->GetPos()) && !CanUseBank())
+        pItem = nullptr;
+
     if (pItem)
     {
         if (!sScriptMgr->OnPlayerCanSellItem(_player, pItem, creature))
@@ -894,7 +915,7 @@ void WorldSession::SendListInventory(ObjectGuid vendorGuid, uint32 vendorEntry)
         vendor->GetMotionMaster()->GetCurrentMovementGeneratorType() == WAYPOINT_MOTION_TYPE)
         vendor->SetHomePosition(vendor->GetPosition());
 
-    SetCurrentVendor(vendorEntry);
+    SetCurrentVendor(vendorGuid, vendorEntry);
 
     VendorItemData const* items = vendorEntry ? sObjectMgr->GetNpcVendorItemList(vendorEntry) : vendor->GetVendorItems();
     if (!items)
@@ -1003,6 +1024,12 @@ void WorldSession::HandleAutoStoreBagItemOpcode(WorldPackets::Item::AutoStoreBag
     }
 
     uint16 src = pItem->GetPos();
+
+    if ((_player->IsBankPos(src) || _player->IsBankPos(packet.DestinationBag, NULL_SLOT)) && !CanUseBank())
+    {
+        _player->SendEquipError(EQUIP_ERR_TOO_FAR_AWAY_FROM_BANK, pItem, nullptr);
+        return;
+    }
 
     // check unequip potability for equipped items and bank bags
     if (_player->IsEquipmentPos (src) || _player->IsBagPos (src))
@@ -1484,6 +1511,13 @@ void WorldSession::HandleItemRefund(WorldPackets::Item::ItemRefund& packet)
 
     // Don't try to refund item currently being disenchanted
     if (_player->GetLootGUID() == packet.ItemGuid)
+        return;
+
+    // The client asks for a refund only while a vendor window is open
+    if (!_player->GetNPCIfCanInteractWith(GetCurrentVendorGuid(), UNIT_NPC_FLAG_VENDOR))
+        return;
+
+    if (_player->IsBankPos(item->GetPos()) && !CanUseBank())
         return;
 
     GetPlayer()->RefundItem(item);
