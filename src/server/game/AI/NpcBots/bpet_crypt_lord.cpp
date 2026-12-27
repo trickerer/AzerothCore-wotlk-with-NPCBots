@@ -190,8 +190,8 @@ public:
 
         void DoLocustActions(uint32 diff)
         {
-            bool is_full = _gathered >= _capacity;
-            bool expired = _activeTimer >= LOCUST_SWARM_SPELL_DURATION;
+            const bool is_full = _gathered >= _capacity;
+            const bool expired = _activeTimer >= LOCUST_SWARM_SPELL_DURATION;
 
             if (Unit* u = me->GetVictim())
             {
@@ -225,7 +225,7 @@ public:
             {
                 _chaseCheckTimer = 0;
 
-                if (me->GetExactDist(petOwner) < (1.5f + 5u * uint32(expired)))
+                if (me->GetExactDist(petOwner) < static_cast<float>(7u + 8u * static_cast<uint32>(expired)))
                 {
                     if (_gathered > 0 && (is_full || expired))
                     {
@@ -242,6 +242,12 @@ public:
                         me->ToTempSummon()->UnSummon(1ms);
                         return;
                     }
+                }
+                if (_activeTimer >= LOCUST_SWARM_SPELL_DURATION + 10000u)
+                {
+                    canUpdate = false;
+                    me->ToTempSummon()->UnSummon(1ms);
+                    return;
                 }
             }
 
