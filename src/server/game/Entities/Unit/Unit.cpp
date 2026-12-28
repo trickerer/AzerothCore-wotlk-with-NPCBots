@@ -11511,9 +11511,9 @@ bool Unit::_IsValidAttackTarget(Unit const* target, SpellInfo const* bySpell, Wo
     //npcbot: allow bots and their summons to ignore this rule
     if (IsNPCBotOrPet() || target->IsNPCBotOrPet())
     {}
-    else if (GetOwnerGUID() && GetOwnerGUID().IsCreature() && sObjectMgr->GetCreatureTemplate(GetOwnerGUID().GetEntry())->IsNPCBotOrPet())
+    else if (GetOwnerGUID() && GetOwnerGUID().IsCreature() && GetOwnerGUID().GetEntry() >= BOT_ENTRY_BEGIN && ASSERT_NOTNULL(sObjectMgr->GetCreatureTemplate(GetOwnerGUID().GetEntry()))->IsNPCBotOrPet())
     {}
-    else if (target->GetOwnerGUID() && target->GetOwnerGUID().IsCreature() && sObjectMgr->GetCreatureTemplate(target->GetOwnerGUID().GetEntry())->IsNPCBotOrPet())
+    else if (target->GetOwnerGUID() && target->GetOwnerGUID().IsCreature() && target->GetOwnerGUID().GetEntry() >= BOT_ENTRY_BEGIN && ASSERT_NOTNULL(sObjectMgr->GetCreatureTemplate(target->GetOwnerGUID().GetEntry()))->IsNPCBotOrPet())
     {}
     else
     //end npcbot
