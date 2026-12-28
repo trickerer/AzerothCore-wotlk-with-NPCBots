@@ -355,22 +355,39 @@ void CombatManager::InheritCombatStatesFrom(Unit const* who)
     //npcbot
     for (auto& ref : mgr._pveRefs)
     {
-        if (!IsInCombatWith(ref.first))
+        if (!ref.second->IsSuppressedFor(who) && !IsInCombatWith(ref.first))
         {
             Unit* target = ref.second->GetOther(who);
             if ((_owner->IsImmuneToPC() && target->IsNPCBotOrPet()) ||
                 (_owner->IsImmuneToNPC() && !target->IsNPCBotOrPet()))
                 continue;
-            SetInCombatWith(target);
+            SetInCombatWith(target, ref.second->IsSuppressedFor(target));
         }
     }
     for (auto& ref : mgr._pvpRefs)
     {
+        if (ref.second->IsSuppressedFor(who))
+            continue;
+
         Unit* target = ref.second->GetOther(who);
         if ((_owner->IsImmuneToPC() && target->IsNPCBotOrPet()) ||
             (_owner->IsImmuneToNPC() && !target->IsNPCBotOrPet()))
             continue;
-        SetInCombatWith(target);
+
+        // the target stays out of combat: refresh the existing ref for our side only
+        bool const targetSuppressed = ref.second->IsSuppressedFor(target);
+        PvPCombatReference* ownRef = Acore::Containers::MapGetValuePtr(_pvpRefs, ref.first);
+        if (targetSuppressed && ownRef && ownRef->IsSuppressedFor(target))
+        {
+            if (_owner->IsAlive() && target->IsAlive())
+            {
+                ownRef->RefreshTimer();
+                ownRef->RefreshFor(_owner);
+            }
+            continue;
+        }
+
+        SetInCombatWith(target, targetSuppressed);
     }
     //end npcbot
 }
